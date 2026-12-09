@@ -1,6 +1,8 @@
 """HTTP entry point for the boilerplate."""
 
 import secrets
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 from uuid import uuid4
 
@@ -25,6 +27,7 @@ from .models import (
     RunPlan,
     RunState,
 )
+from .observability import configure_logging, init_tracing
 from .pipeline import (
     PipelineProviders,
     build_pipeline,
@@ -38,7 +41,16 @@ from .runner import build_executor
 from .security import RateLimited, RateLimiter
 from .workflow import plan_run
 
-app = FastAPI(title=settings.code_agent_name, version=__version__)
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Set up logging and tracing once, before the first request."""
+    configure_logging(settings.log_level)
+    init_tracing(settings.otel_endpoint)
+    yield
+
+
+app = FastAPI(title=settings.code_agent_name, version=__version__, lifespan=lifespan)
 
 # Every route that can spend money or touch a repository sits behind these two
 # checks, and the API fails closed: with no key configured it refuses to run.
