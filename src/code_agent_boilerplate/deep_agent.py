@@ -16,11 +16,17 @@ from .models import (
 from .sandbox import create_sandbox
 from .store import RunStore
 
+# Names must match the Deep Agents filesystem tools exactly, or the interrupt
+# silently never fires: ls, read_file, write_file, edit_file, delete, glob, grep.
 _WRITE_APPROVALS = {
     "write_file": True,
     "edit_file": True,
-    "delete_file": True,
+    "delete": True,
 }
+
+# What the API advertises as gated: the interrupted tools, plus the actions this
+# starter deliberately does not expose as tools at all.
+APPROVAL_REQUIRED_FOR = [*_WRITE_APPROVALS, "branch", "push", "draft_pr"]
 
 SYSTEM_PROMPT = """You are a careful code agent working in an isolated sandbox.
 Only inspect and modify files within the workspace. Respect the repository's
@@ -73,7 +79,7 @@ def run_deep_agent(request: DeepAgentRunRequest, settings: Settings) -> DeepAgen
         status="sandbox_ready",
         workspace=str(workspace),
         model=f"bedrock:{settings.deep_agent_model_id}",
-        approval_required_for=["write_file", "edit_file", "delete_file", "branch", "push", "draft_pr"],
+        approval_required_for=APPROVAL_REQUIRED_FOR,
     )
     if not request.execute:
         return response
