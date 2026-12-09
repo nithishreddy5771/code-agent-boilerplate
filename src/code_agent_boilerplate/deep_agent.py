@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
 from typing import Any
@@ -16,6 +17,7 @@ from .models import (
     DeepAgentRunResponse,
     RunState,
 )
+from .observability import log, run_context, span
 from .sandbox import create_sandbox
 from .store import RunStore
 
@@ -114,25 +116,41 @@ def execute_run(state: RunState, request: DeepAgentRunRequest, settings: Setting
     state.status = "running"
     store.save(state)
     budget = RunBudget(settings.max_agent_steps, settings.max_agent_tokens)
-    try:
-        agent = _build_agent(settings, state.workspace)
-        result = _invoke(
-            agent,
-            {"messages": [{"role": "user", "content": request.request}]},
-            state.run_id,
-            settings,
-            budget,
+    started = time.monotonic()
+    with run_context(state.run_id), span("deep_agent.run", run_id=state.run_id):
+        try:
+            agent = _build_agent(settings, state.workspace)
+            result = _invoke(
+                agent,
+                {"messages": [{"role": "user", "content": request.request}]},
+                state.run_id,
+                settings,
+                budget,
+            )
+        except (BudgetExceeded, RunTimedOut) as exc:
+            state.status = "failed"
+            state.error = str(exc)
+        except Exception as exc:  # noqa: BLE001 - a provider failure is recorded, not raised
+            state.status = "failed"
+            state.error = f"{type(exc).__name__}: {exc}"
+        else:
+            state = _record_result(store, state, result)
+            log(
+                "run.finished",
+                status=state.status,
+                steps=budget.steps,
+                tokens=budget.tokens,
+                seconds=round(time.monotonic() - started, 1),
+            )
+            return state
+        store.save(state)
+        log(
+            "run.failed",
+            status=state.status,
+            error=state.error,
+            seconds=round(time.monotonic() - started, 1),
         )
-    except (BudgetExceeded, RunTimedOut) as exc:
-        state.status = "failed"
-        state.error = str(exc)
-    except Exception as exc:  # noqa: BLE001 - a provider failure is recorded, not raised
-        state.status = "failed"
-        state.error = f"{type(exc).__name__}: {exc}"
-    else:
-        return _record_result(store, state, result)
-    store.save(state)
-    return state
+        return state
 
 
 def run_deep_agent(request: DeepAgentRunRequest, settings: Settings) -> DeepAgentRunResponse:
