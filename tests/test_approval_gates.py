@@ -7,7 +7,7 @@ A key in interrupt_on that does not match a real tool name never fires, so a
 typo here silently lets a write through without approval.
 """
 
-from code_agent_boilerplate.deep_agent import APPROVAL_REQUIRED_FOR, _WRITE_APPROVALS
+from code_agent_boilerplate.deep_agent import _WRITE_APPROVALS, APPROVAL_REQUIRED_FOR
 
 MUTATION_TOOLS = {"write_file", "edit_file", "delete"}
 NOT_TOOLS = {"branch", "push", "draft_pr"}
