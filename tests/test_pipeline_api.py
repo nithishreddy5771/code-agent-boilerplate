@@ -48,14 +48,15 @@ def client(tmp_path, monkeypatch):
             open_draft_pr=providers.open_draft_pr,
         )
     )
-    yield TestClient(api.app)
+    yield TestClient(api.app, headers={"x-api-key": "test-key"})
     api._pipeline_providers = None
 
 
 def test_without_providers_the_endpoint_refuses(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "settings", Settings(state_db_path=tmp_path / "state" / "state.db"))
     api._pipeline_providers = None
-    assert TestClient(api.app).post("/v1/pipelines/runs", json=BODY).status_code == 409
+    client = TestClient(api.app, headers={"x-api-key": "test-key"})
+    assert client.post("/v1/pipelines/runs", json=BODY).status_code == 409
 
 
 def test_run_pauses_then_completes(client):
