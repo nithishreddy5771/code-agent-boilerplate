@@ -14,6 +14,8 @@ It deliberately contains no company-specific repositories, knowledge, credential
   stops at every human gate and resumes after a restart
 - Optional Deep Agents runtime with AWS Bedrock and isolated per-run workspaces
 - A GitHub source-control adapter that opens draft pull requests only
+- API key auth that fails closed, a per-client rate limit, and per-run step,
+  token and wall-clock caps
 - Container and environment templates
 
 ## Quick start
@@ -55,6 +57,32 @@ the `DEEP_AGENT_MODEL_ID` / `AWS_REGION` environment variables.
 Deep Agents requires approval interrupts for file writes, edits, and deletes.
 Branch creation, pushing, and draft-PR creation are intentionally not exposed
 as tools in this starter; add them through an approved source-control adapter.
+
+## Running it safely
+
+Every `/v1` route needs an API key and is rate limited per client. With no
+`API_KEY` configured the API answers `503` instead of running open, so a
+misconfigured deployment fails closed.
+
+```bash
+curl -X POST http://127.0.0.1:8000/v1/deep-agent/runs \
+  -H "x-api-key: $API_KEY" -H 'content-type: application/json' -d @request.json
+```
+
+A run is bounded three ways, and hitting any of them fails the run instead of
+truncating it quietly:
+
+- `MAX_AGENT_STEPS` model calls, passed to LangGraph as `recursion_limit` and
+  counted again by the callback in `budget.py`
+- `MAX_AGENT_TOKENS` tokens, counted from each model response
+- `MAX_RUN_SECONDS` wall clock
+
+A Bedrock run takes minutes, so `POST /v1/deep-agent/runs` only stages the run
+and hands the work to an executor; poll `GET /v1/deep-agent/runs/{id}` for
+`queued`, `running`, `awaiting_approval`, `complete` or `failed` (with `error`).
+Call `configure_executor(build_executor(settings.max_workers))` at startup to
+size the pool. A failed provider call is recorded on the run; it never looks
+like a finished run.
 
 ## Gated pipeline
 
