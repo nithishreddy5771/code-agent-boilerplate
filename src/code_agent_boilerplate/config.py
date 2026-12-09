@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     aws_region: str = "us-east-1"
     sandbox_source_root: Path = Path("./repositories")
     sandbox_work_root: Path = Path("./.agent-sandboxes")
+    state_db_path: Path = Path("./.agent-state/state.db")
 
 
 settings = Settings()
