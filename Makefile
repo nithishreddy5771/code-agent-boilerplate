@@ -16,3 +16,6 @@ lint:
 
 run:
 	$(BIN)/uvicorn code_agent_boilerplate.api:app --reload
+
+evals:
+	.venv/bin/python -m pytest -q tests/test_evals.py
