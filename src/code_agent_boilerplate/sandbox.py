@@ -37,7 +37,22 @@ class SandboxError(ValueError):
 
 
 def _is_safe_member(path: Path) -> bool:
-    return path.name not in _BLOCKED_NAMES and not path.name.endswith(_BLOCKED_SUFFIXES)
+    return (
+        not path.is_symlink()
+        and path.name not in _BLOCKED_NAMES
+        and not path.name.endswith(_BLOCKED_SUFFIXES)
+    )
+
+
+def _ignore_unsafe(directory: str, names: list[str]) -> set[str]:
+    """Skip blocked names and every symlink, so nothing outside the repo gets copied in."""
+    return {
+        name
+        for name in names
+        if name in _BLOCKED_NAMES
+        or name.endswith(_BLOCKED_SUFFIXES)
+        or (Path(directory) / name).is_symlink()
+    }
 
 
 def _safe_relative_path(raw_path: str) -> Path:
@@ -65,18 +80,17 @@ def create_sandbox(contract: RepositoryContract, settings: Settings) -> Path:
 
     for allowed_path in contract.allowed_edit_paths:
         relative = _safe_relative_path(allowed_path)
-        origin = (source / relative).resolve()
+        unresolved = source / relative
+        origin = unresolved.resolve()
         if origin != source and source not in origin.parents:
             raise SandboxError(f"Path escapes repository: {allowed_path!r}")
+        if unresolved.is_symlink():
+            continue
         if not origin.exists() or not _is_safe_member(origin):
             continue
         target = destination / relative
         if origin.is_dir():
-            shutil.copytree(
-                origin,
-                target,
-                ignore=shutil.ignore_patterns(*_BLOCKED_NAMES, "*.pem", "*.key", "*.p12", "*.pfx"),
-            )
+            shutil.copytree(origin, target, symlinks=True, ignore=_ignore_unsafe)
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(origin, target)

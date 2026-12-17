@@ -1,6 +1,7 @@
 """Public contracts for a safe code-agent run."""
 
 from enum import StrEnum
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -51,3 +52,23 @@ class DeepAgentRunResponse(BaseModel):
     model: str
     output: str | None = None
     approval_required_for: list[str]
+
+
+class ApprovalDecision(BaseModel):
+    """One human decision for one pending write, matched to the request by position."""
+
+    type: Literal["approve", "edit", "reject"]
+    edited_action: dict[str, Any] | None = None
+    message: str | None = None
+
+
+class DecisionRequest(BaseModel):
+    decisions: list[ApprovalDecision] = Field(min_length=1)
+
+
+class RunState(BaseModel):
+    run_id: str
+    status: str
+    workspace: str
+    pending_actions: list[dict[str, Any]] = []
+    output: str | None = None
