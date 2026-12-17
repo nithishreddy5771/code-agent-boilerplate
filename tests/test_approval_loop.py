@@ -35,7 +35,7 @@ def env(tmp_path, monkeypatch):
     agent = FakeAgent()
     monkeypatch.setattr(api, "settings", settings)
     monkeypatch.setattr(deep_agent, "_build_agent", lambda s, w: agent)
-    return TestClient(api.app), agent
+    return TestClient(api.app, headers={"x-api-key": "test-key"}), agent
 
 
 BODY = {

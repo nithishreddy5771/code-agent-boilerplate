@@ -1,13 +1,20 @@
 """HTTP entry point for the boilerplate."""
 
+import secrets
 from typing import Any
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 
 from . import __version__
 from .config import settings
-from .deep_agent import DeepAgentUnavailable, decide_run, get_run, run_deep_agent
+from .deep_agent import (
+    DeepAgentUnavailable,
+    decide_run,
+    execute_run,
+    get_run,
+    prepare_run,
+)
 from .models import (
     CreateRunRequest,
     DecisionRequest,
@@ -27,9 +34,56 @@ from .pipeline import (
     resume_run,
     start_run,
 )
+from .runner import build_executor
+from .security import RateLimited, RateLimiter
 from .workflow import plan_run
 
 app = FastAPI(title=settings.code_agent_name, version=__version__)
+
+# Every route that can spend money or touch a repository sits behind these two
+# checks, and the API fails closed: with no key configured it refuses to run.
+_executor: Any = None
+_limiter: RateLimiter | None = None
+_limiter_settings: tuple[int, int] | None = None
+
+
+def configure_executor(executor: Any) -> None:
+    """Replace the run executor, for example with a bounded thread pool."""
+    global _executor
+    _executor = executor
+
+
+def _run_executor() -> Any:
+    global _executor
+    if _executor is None:
+        _executor = build_executor(settings.max_workers)
+    return _executor
+
+
+def _rate_limiter() -> RateLimiter:
+    global _limiter, _limiter_settings
+    key = (settings.rate_limit_per_minute, id(settings))
+    if _limiter is None or _limiter_settings != key:
+        _limiter = RateLimiter(settings.rate_limit_per_minute)
+        _limiter_settings = key
+    return _limiter
+
+
+def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
+    """No configured key means no access, not open access."""
+    if not settings.api_key:
+        raise HTTPException(status_code=503, detail="API key is not configured.")
+    if not secrets.compare_digest(x_api_key or "", settings.api_key):
+        raise HTTPException(status_code=401, detail="Invalid or missing API key.")
+
+
+def guard(request: Request, x_api_key: str | None = Header(default=None)) -> None:
+    """Auth and rate limit for one request."""
+    require_api_key(x_api_key)
+    try:
+        _rate_limiter().check(request.client.host if request.client else "unknown")
+    except RateLimited as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
 
 
 @app.get("/healthz")
@@ -37,21 +91,31 @@ def healthz() -> dict[str, str]:
     return {"status": "ok", "environment": settings.code_agent_env, "version": __version__}
 
 
-@app.post("/v1/runs", response_model=RunPlan, status_code=201)
+@app.post("/v1/runs", response_model=RunPlan, status_code=201, dependencies=[Depends(guard)])
 def create_run(request: CreateRunRequest) -> RunPlan:
     return plan_run(request)
 
 
-@app.post("/v1/deep-agent/runs", response_model=DeepAgentRunResponse, status_code=201)
+@app.post(
+    "/v1/deep-agent/runs",
+    response_model=DeepAgentRunResponse,
+    status_code=201,
+    dependencies=[Depends(guard)],
+)
 def create_deep_agent_run(request: DeepAgentRunRequest) -> DeepAgentRunResponse:
-    """Create a sandboxed Deep Agent run; live Bedrock invocation is opt-in."""
+    """Stage the run, then execute it off the request. Live Bedrock is opt-in."""
     try:
-        return run_deep_agent(request, settings)
+        response, state = prepare_run(request, settings)
     except (DeepAgentUnavailable, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if request.execute:
+        _run_executor().submit(execute_run, state, request, settings)
+    return response
 
 
-@app.get("/v1/deep-agent/runs/{run_id}", response_model=RunState)
+@app.get(
+    "/v1/deep-agent/runs/{run_id}", response_model=RunState, dependencies=[Depends(guard)]
+)
 def read_deep_agent_run(run_id: str) -> RunState:
     state = get_run(run_id, settings)
     if state is None:
@@ -59,7 +123,11 @@ def read_deep_agent_run(run_id: str) -> RunState:
     return state
 
 
-@app.post("/v1/deep-agent/runs/{run_id}/decisions", response_model=RunState)
+@app.post(
+    "/v1/deep-agent/runs/{run_id}/decisions",
+    response_model=RunState,
+    dependencies=[Depends(guard)],
+)
 def decide_deep_agent_run(run_id: str, body: DecisionRequest) -> RunState:
     """Approve, edit or reject the writes a paused run is waiting on."""
     try:
@@ -112,7 +180,12 @@ def _pipeline_state(
     )
 
 
-@app.post("/v1/pipelines/runs", response_model=PipelineRunState, status_code=201)
+@app.post(
+    "/v1/pipelines/runs",
+    response_model=PipelineRunState,
+    status_code=201,
+    dependencies=[Depends(guard)],
+)
 def create_pipeline_run(request: CreateRunRequest) -> PipelineRunState:
     """Start a gated pipeline run; it stops at the first human gate."""
     graph = _pipeline_graph()
@@ -121,7 +194,11 @@ def create_pipeline_run(request: CreateRunRequest) -> PipelineRunState:
     return _pipeline_state(run_id, read_run(graph, run_id) or {}, pending_gate(result))
 
 
-@app.get("/v1/pipelines/runs/{run_id}", response_model=PipelineRunState)
+@app.get(
+    "/v1/pipelines/runs/{run_id}",
+    response_model=PipelineRunState,
+    dependencies=[Depends(guard)],
+)
 def read_pipeline_run(run_id: str) -> PipelineRunState:
     graph = _pipeline_graph()
     values = read_run(graph, run_id)
@@ -131,7 +208,11 @@ def read_pipeline_run(run_id: str) -> PipelineRunState:
     return _pipeline_state(run_id, values, pending_gate_from_snapshot(snapshot))
 
 
-@app.post("/v1/pipelines/runs/{run_id}/decisions", response_model=PipelineRunState)
+@app.post(
+    "/v1/pipelines/runs/{run_id}/decisions",
+    response_model=PipelineRunState,
+    dependencies=[Depends(guard)],
+)
 def decide_pipeline_run(run_id: str, body: PipelineDecisionRequest) -> PipelineRunState:
     """Approve or reject the stage a paused pipeline run is waiting on."""
     graph = _pipeline_graph()

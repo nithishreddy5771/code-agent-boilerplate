@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeout
 from typing import Any
 from uuid import uuid4
 
+from .budget import BudgetCallback, BudgetExceeded, RunBudget
 from .config import Settings
 from .models import (
     ApprovalDecision,
@@ -39,6 +42,10 @@ class DeepAgentUnavailable(RuntimeError):
     """Raised when optional Deep Agents dependencies are not installed."""
 
 
+class RunTimedOut(RuntimeError):
+    """A run took longer than its configured limit."""
+
+
 def _build_agent(settings: Settings, workspace: str):
     """Create a Bedrock Deep Agent lazily so planning works without AWS SDK setup."""
     try:
@@ -63,36 +70,77 @@ def _build_agent(settings: Settings, workspace: str):
     )
 
 
-def run_deep_agent(request: DeepAgentRunRequest, settings: Settings) -> DeepAgentRunResponse:
-    """Stage a repo and optionally invoke Bedrock through Deep Agents.
-
-    ``execute=False`` is deliberately the default: it lets callers validate
-    contracts and sandbox boundaries before granting a live model invocation.
-    """
+def prepare_run(
+    request: DeepAgentRunRequest, settings: Settings
+) -> tuple[DeepAgentRunResponse, RunState]:
+    """Stage a repository and record a queued run. Nothing is spent here."""
     if not settings.deep_agent_enabled:
         raise DeepAgentUnavailable("Deep Agent execution is disabled by configuration.")
 
     run_id = str(uuid4())
     workspace = create_sandbox(request.repository, settings)
+    state = RunState(run_id=run_id, status="queued", workspace=str(workspace))
+    RunStore(settings.state_db_path).save(state)
     response = DeepAgentRunResponse(
         run_id=run_id,
-        status="sandbox_ready",
+        status="queued",
         workspace=str(workspace),
         model=f"bedrock:{settings.deep_agent_model_id}",
         approval_required_for=APPROVAL_REQUIRED_FOR,
     )
+    return response, state
+
+
+def _invoke(agent: Any, payload: Any, run_id: str, settings: Settings, budget: RunBudget) -> Any:
+    """Invoke the agent with a step cap, a token budget and a wall-clock limit."""
+    config = {
+        "configurable": {"thread_id": run_id},
+        "recursion_limit": settings.max_agent_steps,
+        "callbacks": [BudgetCallback(budget)],
+    }
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="code-agent-invoke")
+    future = pool.submit(agent.invoke, payload, config)
+    try:
+        return future.result(timeout=settings.max_run_seconds)
+    except FuturesTimeout:
+        raise RunTimedOut(f"Run exceeded {settings.max_run_seconds:.0f}s") from None
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def execute_run(state: RunState, request: DeepAgentRunRequest, settings: Settings) -> RunState:
+    """Run a prepared request. A failure lands on the run instead of escaping."""
+    store = RunStore(settings.state_db_path)
+    state.status = "running"
+    store.save(state)
+    budget = RunBudget(settings.max_agent_steps, settings.max_agent_tokens)
+    try:
+        agent = _build_agent(settings, state.workspace)
+        result = _invoke(
+            agent,
+            {"messages": [{"role": "user", "content": request.request}]},
+            state.run_id,
+            settings,
+            budget,
+        )
+    except (BudgetExceeded, RunTimedOut) as exc:
+        state.status = "failed"
+        state.error = str(exc)
+    except Exception as exc:  # noqa: BLE001 - a provider failure is recorded, not raised
+        state.status = "failed"
+        state.error = f"{type(exc).__name__}: {exc}"
+    else:
+        return _record_result(store, state, result)
+    store.save(state)
+    return state
+
+
+def run_deep_agent(request: DeepAgentRunRequest, settings: Settings) -> DeepAgentRunResponse:
+    """Prepare and execute in one call, for callers that want a blocking run."""
+    response, state = prepare_run(request, settings)
     if not request.execute:
         return response
-
-    state = RunState(run_id=run_id, status="running", workspace=str(workspace))
-    store = RunStore(settings.state_db_path)
-    store.save(state)
-    agent = _build_agent(settings, str(workspace))
-    result = agent.invoke(
-        {"messages": [{"role": "user", "content": request.request}]},
-        config={"configurable": {"thread_id": run_id}},
-    )
-    state = _record_result(store, state, result)
+    state = execute_run(state, request, settings)
     response.status = state.status
     response.output = state.output
     return response
@@ -145,9 +193,15 @@ def decide_run(
 
     from langgraph.types import Command
 
-    agent = _build_agent(settings, state.workspace)
-    result = agent.invoke(
-        Command(resume={"decisions": payload}),
-        config={"configurable": {"thread_id": run_id}},
-    )
+    budget = RunBudget(settings.max_agent_steps, settings.max_agent_tokens)
+    state.status = "running"
+    store.save(state)
+    try:
+        agent = _build_agent(settings, state.workspace)
+        result = _invoke(agent, Command(resume={"decisions": payload}), run_id, settings, budget)
+    except (BudgetExceeded, RunTimedOut) as exc:
+        state.status = "failed"
+        state.error = str(exc)
+        store.save(state)
+        return state
     return _record_result(store, state, result)

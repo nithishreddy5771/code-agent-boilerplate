@@ -72,6 +72,7 @@ class RunState(BaseModel):
     workspace: str
     pending_actions: list[dict[str, Any]] = []
     output: str | None = None
+    error: str | None = None
 
 
 class PipelineDecisionRequest(BaseModel):
