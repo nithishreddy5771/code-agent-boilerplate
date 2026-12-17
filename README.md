@@ -132,6 +132,25 @@ workspace (refusing any path that escapes it), commits a branch, pushes with a
 one-off credential URL so the token never lands in git config or a log line, and
 opens a **draft** pull request.
 
+## Logs, traces and evals
+
+Logs are one JSON object per line and carry the `run_id`, so a single run can be
+followed from start to finish:
+
+```json
+{"level": "INFO", "event": "run.finished", "run_id": "…", "status": "awaiting_approval", "steps": 3, "tokens": 812, "seconds": 12.4}
+```
+
+Set `OTEL_ENDPOINT` to send spans over OTLP to any collector (Langfuse, Jaeger, a
+local collector). Without it, or without the OpenTelemetry packages installed,
+tracing is a no-op and the dependency set stays small.
+
+`evals.py` holds deterministic checks over a recorded run trace: every write was
+approved, every write stayed inside the repository contract, no secret file was
+touched, and the run stopped at a draft pull request. Traces are JSON Lines (see
+`evals/sample_trace.jsonl`), and the checks run in CI as ordinary tests, so a
+guardrail regression fails the build rather than a review.
+
 ## Integration points
 
 Implement the protocols in `src/code_agent_boilerplate/providers.py` for your own:

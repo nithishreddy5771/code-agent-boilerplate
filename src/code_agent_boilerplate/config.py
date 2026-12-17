@@ -25,6 +25,8 @@ class Settings(BaseSettings):
     max_agent_steps: int = 25
     max_agent_tokens: int = 40_000
     max_run_seconds: float = 600.0
+    log_level: str = "INFO"
+    otel_endpoint: str = ""
 
 
 settings = Settings()
