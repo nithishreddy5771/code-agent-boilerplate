@@ -72,3 +72,25 @@ class RunState(BaseModel):
     workspace: str
     pending_actions: list[dict[str, Any]] = []
     output: str | None = None
+
+
+class PipelineDecisionRequest(BaseModel):
+    """One human decision at one pipeline gate."""
+
+    decision: Literal["approve", "reject"]
+    note: str | None = None
+
+
+class PipelineRunState(BaseModel):
+    """A pipeline run as the API reports it."""
+
+    run_id: str
+    stage: str
+    status: Literal["awaiting_approval", "rejected", "complete"]
+    pending_gate: dict[str, Any] | None = None
+    plan: str | None = None
+    evaluation: str | None = None
+    changes: list[dict[str, str]] = []
+    test_output: str | None = None
+    review: str | None = None
+    pr_url: str | None = None

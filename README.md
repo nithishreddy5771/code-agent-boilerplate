@@ -10,7 +10,10 @@ It deliberately contains no company-specific repositories, knowledge, credential
 - A human-gated workflow: analyse → evaluate → implement → test → review → draft PR
 - Typed repository contracts with edit-path allowlists
 - Provider interfaces for an LLM agent, source control, test runner, and knowledge store
+- A gated pipeline (analyse, evaluate, implement, test, review, draft PR) that
+  stops at every human gate and resumes after a restart
 - Optional Deep Agents runtime with AWS Bedrock and isolated per-run workspaces
+- A GitHub source-control adapter that opens draft pull requests only
 - Container and environment templates
 
 ## Quick start
@@ -52,6 +55,54 @@ the `DEEP_AGENT_MODEL_ID` / `AWS_REGION` environment variables.
 Deep Agents requires approval interrupts for file writes, edits, and deletes.
 Branch creation, pushing, and draft-PR creation are intentionally not exposed
 as tools in this starter; add them through an approved source-control adapter.
+
+## Gated pipeline
+
+`pipeline.py` runs the real order of work, with a human decision before each
+irreversible step:
+
+```
+analyse -> [gate] -> evaluate -> [gate] -> implement -> test -> review -> [gate] -> draft PR
+```
+
+Each gate pauses the run with a LangGraph interrupt and the run is checkpointed,
+so a run waiting for a decision survives a restart. A rejection ends the run
+without touching source control.
+
+The stages call provider callables, so the starter ships no default model, test
+runner or source control: wire your own in once at startup.
+
+```python
+from code_agent_boilerplate import api
+from code_agent_boilerplate.pipeline import PipelineProviders
+from code_agent_boilerplate.source_control import GitHubSourceControl
+
+api.configure_pipeline(
+    PipelineProviders(
+        analyse=lambda request: ...,                 # your model
+        evaluate=lambda request, plan: ...,
+        implement=lambda plan, evaluation: [{"path": "src/app.py", "content": "..."}],
+        run_tests=lambda changes: ...,               # your test runner
+        review=lambda changes, output: ...,
+        open_draft_pr=lambda changes, request: ...,  # see source_control.py
+    )
+)
+```
+
+```bash
+# Start a run: it stops at the first gate and returns what it is waiting on.
+curl -X POST http://127.0.0.1:8000/v1/pipelines/runs -H 'content-type: application/json' \
+  -d '{"repository": {"id": "payments-api", "url": "git@github.com:your-org/payments-api.git", "allowed_edit_paths": ["src/"]}, "request": "Add idempotency keys to charge creation."}'
+
+# Approve the stage it is waiting on, or reject it with a note.
+curl -X POST http://127.0.0.1:8000/v1/pipelines/runs/<run_id>/decisions \
+  -H 'content-type: application/json' -d '{"decision": "approve"}'
+```
+
+`source_control.py` holds one concrete adapter: it writes the changes inside the
+workspace (refusing any path that escapes it), commits a branch, pushes with a
+one-off credential URL so the token never lands in git config or a log line, and
+opens a **draft** pull request.
 
 ## Integration points
 
